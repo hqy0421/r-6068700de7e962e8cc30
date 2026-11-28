@@ -17,6 +17,11 @@ type Queue interface {
 
 	// DequeueBatch claims up to 'limit' available executions atomically.
 	// Returns nil slice if queue is empty.
+	//
+	// Before claiming, implementations must recover lost executions: items
+	// whose visibility expired more than MaxRetries times without a result
+	// report (the claiming worker crashed or lost contact) are moved to the
+	// DLQ in the same transaction, and are never handed out again.
 	DequeueBatch(ctx context.Context, tenantIDs []uuid.UUID, limit int) ([]QueueItem, error)
 
 	// Complete marks execution as SUCCEEDED/COMPLETED and saves the exit code.

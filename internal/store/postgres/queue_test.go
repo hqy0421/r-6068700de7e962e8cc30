@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -64,6 +66,14 @@ func TestEnqueue_ExecutionNotFound(t *testing.T) {
 	}
 }
 
+// expectEmptyReap registers the automatic-recovery lookup that runs first
+// inside every DequeueBatch transaction, returning no exhausted executions.
+func expectEmptyReap(mock sqlmock.Sqlmock) {
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue`).
+		WithArgs(MaxRetries).
+		WillReturnRows(sqlmock.NewRows([]string{"execution_id", "attempt"}))
+}
+
 // DequeueBatch Tests
 func TestDequeueBatch_Success(t *testing.T) {
 	store, mock := newMockStore(t)
@@ -78,6 +88,9 @@ func TestDequeueBatch_Success(t *testing.T) {
 	payload2 := json.RawMessage(`{"task": "test2"}`)
 
 	mock.ExpectBegin()
+
+	// Automatic recovery runs first: nothing exhausted.
+	expectEmptyReap(mock)
 
 	// SELECT ... FOR UPDATE SKIP LOCKED LIMIT 3
 	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
@@ -122,11 +135,17 @@ func TestDequeueBatch_PriorityQueryStructure(t *testing.T) {
 	ctx := context.Background()
 	tenantID := uuid.New()
 
-	// Verify that the generated SQL explicitly includes "ORDER BY priority DESC"
-	// and "created_at ASC". This catches regression if someone deletes the sorting logic.
 	mock.ExpectBegin()
-	// SELECT id, execution_id, payload FROM execution_queue WHERE visible_after <= NOW() AND tenant_id = ANY($2) ORDER BY priority DESC, created_at ASC FOR UPDATE SKIP LOCKED LIMIT $1
-	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue .* ORDER BY priority DESC, created_at ASC FOR UPDATE SKIP LOCKED .*`).
+	expectEmptyReap(mock)
+
+	// Verify that the generated SQL explicitly includes "ORDER BY priority DESC"
+	// and "created_at ASC", and that it never hands out exhausted items
+	// (attempt <= MaxRetries guard). This catches regression if someone
+	// deletes the sorting or the exhaustion guard.
+	claimPattern := fmt.Sprintf(
+		`SELECT id, execution_id, payload FROM execution_queue .* attempt <= %d .* ORDER BY priority DESC, created_at ASC FOR UPDATE SKIP LOCKED .*`,
+		MaxRetries)
+	mock.ExpectQuery(claimPattern).
 		WithArgs(1, sqlmock.AnyArg()). // Limit, TenantID array
 		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
 			AddRow(100, uuid.New(), []byte("{}"))) // Mock returns dummy data
@@ -157,6 +176,7 @@ func TestDequeueBatch_EmptyQueue(t *testing.T) {
 	ctx := context.Background()
 
 	mock.ExpectBegin()
+	expectEmptyReap(mock)
 	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"})) // Empty result
 	mock.ExpectRollback()
@@ -181,6 +201,9 @@ func TestDequeueBatch_WithTenantFilter(t *testing.T) {
 	payload := json.RawMessage(`{}`)
 
 	mock.ExpectBegin()
+
+	// Automatic recovery runs first: nothing exhausted.
+	expectEmptyReap(mock)
 
 	// Should include tenant filter in query
 	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
@@ -215,6 +238,7 @@ func TestDequeueBatch_LimitDefaultsToOne(t *testing.T) {
 	ctx := context.Background()
 
 	mock.ExpectBegin()
+	expectEmptyReap(mock)
 	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}))
 	mock.ExpectRollback()
@@ -237,6 +261,8 @@ func TestDequeueBatch_SingleItem(t *testing.T) {
 
 	mock.ExpectBegin()
 
+	expectEmptyReap(mock)
+
 	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
 			AddRow(queueID, execID, payload))
@@ -258,6 +284,192 @@ func TestDequeueBatch_SingleItem(t *testing.T) {
 	}
 	if string(items[0].Payload) != string(payload) {
 		t.Errorf("got payload %s, want %s", items[0].Payload, payload)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestDequeueBatch_ReapsLostExecutions covers the poison-pill scenario: the
+// queue contains only an exhausted execution (claimed MaxRetries+1 times,
+// never reported back). It must be dead-lettered, removed from the queue and
+// marked FAILED — and crucially the recovery must be committed even though
+// nothing remains to be claimed.
+func TestDequeueBatch_ReapsLostExecutions(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	ctx := context.Background()
+	lostID := uuid.New()
+
+	mock.ExpectBegin()
+
+	// Recovery finds one exhausted lost execution.
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue`).
+		WithArgs(MaxRetries).
+		WillReturnRows(sqlmock.NewRows([]string{"execution_id", "attempt"}).
+			AddRow(lostID, MaxRetries+1))
+
+	// DLQ insert (idempotent), queue cleanup, terminal state — one transaction.
+	mock.ExpectExec(`INSERT INTO execution_dlq .* ON CONFLICT`).
+		WithArgs(lostContactErrMsg, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM execution_queue`).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions`).
+		WithArgs("FAILED", lostContactErrMsg, sqlmock.AnyArg(), "SUCCEEDED", "FAILED", "CANCELLED").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// Nothing left to claim.
+	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}))
+
+	// Recovery must be committed even though nothing was claimable.
+	mock.ExpectCommit()
+
+	items, err := store.DequeueBatch(ctx, nil, 5)
+	if err != nil {
+		t.Fatalf("DequeueBatch failed: %v", err)
+	}
+	if len(items) != 0 {
+		t.Errorf("expected no items, got %d", len(items))
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// TestDequeueBatch_ReapAndClaimInSameTransaction verifies that recovering an
+// exhausted execution and claiming a healthy one happen in a single commit.
+func TestDequeueBatch_ReapAndClaimInSameTransaction(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	ctx := context.Background()
+	lostID := uuid.New()
+	healthyID := uuid.New()
+	queueID := int64(7)
+	payload := json.RawMessage(`{"task": "healthy"}`)
+
+	mock.ExpectBegin()
+
+	// Recovery: one exhausted lost execution.
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue`).
+		WithArgs(MaxRetries).
+		WillReturnRows(sqlmock.NewRows([]string{"execution_id", "attempt"}).
+			AddRow(lostID, MaxRetries+1))
+	mock.ExpectExec(`INSERT INTO execution_dlq`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`DELETE FROM execution_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions`).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// Claim: one healthy item is still handed out normally.
+	mock.ExpectQuery(`SELECT id, execution_id, payload FROM execution_queue`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "execution_id", "payload"}).
+			AddRow(queueID, healthyID, payload))
+	mock.ExpectExec(`UPDATE execution_queue`).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE executions`).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	mock.ExpectCommit()
+
+	items, err := store.DequeueBatch(ctx, nil, 5)
+	if err != nil {
+		t.Fatalf("DequeueBatch failed: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(items))
+	}
+	if items[0].ExecutionID != healthyID {
+		t.Errorf("got executionID %v, want %v", items[0].ExecutionID, healthyID)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestReapLostExecutions_NoExhaustedItems(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	// Nothing exhausted: no further statements must execute.
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue`).
+		WithArgs(MaxRetries).
+		WillReturnRows(sqlmock.NewRows([]string{"execution_id", "attempt"}))
+
+	reaped, err := reapLostExecutions(context.Background(), store.db)
+	if err != nil {
+		t.Fatalf("reapLostExecutions failed: %v", err)
+	}
+	if len(reaped) != 0 {
+		t.Errorf("expected 0 reaped, got %d", len(reaped))
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestReapLostExecutions_MovesExhaustedToDLQ(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	ctx := context.Background()
+	lost1, lost2 := uuid.New(), uuid.New()
+
+	// Only visibility-expired items past the retry budget are selected;
+	// items with a live heartbeat (visible_after in the future) never match.
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue .* visible_after <= NOW\(\) AND attempt >`).
+		WithArgs(MaxRetries).
+		WillReturnRows(sqlmock.NewRows([]string{"execution_id", "attempt"}).
+			AddRow(lost1, MaxRetries+1).
+			AddRow(lost2, MaxRetries+3))
+
+	// 1. DLQ insert records the exhaustion reason and is idempotent.
+	mock.ExpectExec(`INSERT INTO execution_dlq .* ON CONFLICT`).
+		WithArgs(lostContactErrMsg, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+
+	// 2. Queue cleanup.
+	mock.ExpectExec(`DELETE FROM execution_queue WHERE execution_id = ANY`).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+
+	// 3. Terminal state, guarded against overwriting existing terminal states.
+	mock.ExpectExec(`UPDATE executions`).
+		WithArgs("FAILED", lostContactErrMsg, sqlmock.AnyArg(), "SUCCEEDED", "FAILED", "CANCELLED").
+		WillReturnResult(sqlmock.NewResult(0, 2))
+
+	reaped, err := reapLostExecutions(ctx, store.db)
+	if err != nil {
+		t.Fatalf("reapLostExecutions failed: %v", err)
+	}
+	if len(reaped) != 2 {
+		t.Fatalf("expected 2 reaped, got %d", len(reaped))
+	}
+	if reaped[0].executionID != lost1 || reaped[0].attempt != MaxRetries+1 {
+		t.Errorf("unexpected first reaped entry: %+v", reaped[0])
+	}
+	if reaped[1].executionID != lost2 || reaped[1].attempt != MaxRetries+3 {
+		t.Errorf("unexpected second reaped entry: %+v", reaped[1])
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+func TestReapLostExecutions_QueryError(t *testing.T) {
+	store, mock := newMockStore(t)
+	defer store.db.Close()
+
+	mock.ExpectQuery(`SELECT execution_id, attempt FROM execution_queue`).
+		WithArgs(MaxRetries).
+		WillReturnError(errors.New("connection reset"))
+
+	_, err := reapLostExecutions(context.Background(), store.db)
+	if err == nil {
+		t.Error("expected error, got nil")
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -333,8 +545,8 @@ func TestFail_PermanentFailure(t *testing.T) {
 		WithArgs(executionID).
 		WillReturnRows(sqlmock.NewRows([]string{"attempt"}).AddRow(MaxRetries + 1))
 
-	// Insert into DLQ first
-	mock.ExpectExec(`INSERT INTO execution_dlq`).
+	// Insert into DLQ first (idempotent: ON CONFLICT DO NOTHING)
+	mock.ExpectExec(`INSERT INTO execution_dlq .* ON CONFLICT`).
 		WithArgs(errMsg, executionID).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
